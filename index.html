@@ -574,6 +574,45 @@
     }
     .ar-locked-bar.is-visible { display: flex; }
 
+    /* AR Locked Freeroam Controls (Joystick + Elevation) */
+    .ar-freeroam-controls {
+      display: none;
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 65;
+    }
+    .ar-freeroam-controls.is-visible {
+      display: block;
+    }
+    .ar-joystick {
+      position: fixed;
+      left: 20px;
+      bottom: 84px;
+      width: 110px;
+      height: 110px;
+      border-radius: 50%;
+      background: rgba(11, 16, 14, 0.56);
+      border: 1.5px solid rgba(201, 164, 92, 0.55);
+      backdrop-filter: blur(6px);
+      display: grid;
+      place-items: center;
+      pointer-events: auto;
+      touch-action: none;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    }
+    .ar-elev {
+      position: fixed;
+      right: 20px;
+      bottom: 92px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      pointer-events: auto;
+      touch-action: none;
+    }
+
+
     /* AR Help Modal (for Desktop / Unsupported Browsers) */
     .modal-backdrop {
       position: fixed;
@@ -861,9 +900,21 @@
       <!-- Locked Walkthrough Bar (compact so view is clear while walking inside) -->
       <div class="ar-locked-bar" id="arLockedBar">
         <span style="font-family:var(--font-mono);font-size:10px;color:var(--gold-bright);letter-spacing:0.08em;">
-          TERKUNCI · JALAN MASUK
+          TERKUNCI · JALAN / JOYSTICK
         </span>
         <button class="ar-chip" id="btnUnlockAR" type="button" style="padding:0 12px;">Unlock / Atur</button>
+      </div>
+    </div>
+    <!-- AR Freeroam Controls (Active when Locked) -->
+    <div class="ar-freeroam-controls" id="arFreeroamControls">
+      <div class="ar-joystick" id="arJoystick">
+        <div class="touch-joystick__ring"></div>
+        <div class="touch-joystick__knob" id="arJoystickKnob"></div>
+        <span class="touch-joystick__label">AR Walk</span>
+      </div>
+      <div class="ar-elev">
+        <button class="elev-btn" id="btnArElevUp" type="button" aria-label="Naik">▲</button>
+        <button class="elev-btn" id="btnArElevDown" type="button" aria-label="Turun">▼</button>
       </div>
     </div>
   </div>
@@ -1078,7 +1129,12 @@
         basePosition: new THREE.Vector3(),
         scale: 1.0,
         rotDeg: 0,
-        elevOffset: 0
+        elevOffset: 0,
+        joyX: 0,
+        joyY: 0,
+        elevDir: 0,
+        velocity: new THREE.Vector3(),
+        walkSpeed: 3.2
       }
     };
 
@@ -1351,6 +1407,7 @@
     const arPlacePanel = document.getElementById('arPlacePanel');
     const arAdjustPanel = document.getElementById('arAdjustPanel');
     const arLockedBar = document.getElementById('arLockedBar');
+    const arFreeroamControls = document.getElementById('arFreeroamControls');
 
     // Prevent taps on AR DOM Overlay from firing XR 'select'
     arOverlay.addEventListener('beforexrselect', (e) => e.preventDefault());
@@ -1377,6 +1434,7 @@
         arPlacePanel.classList.remove('is-hidden');
         arAdjustPanel.classList.add('is-hidden');
         arLockedBar.classList.remove('is-visible');
+        arFreeroamControls.classList.remove('is-visible');
       } else if (phase === 'adjusting') {
         arPivotGroup.visible = true;
         reticle.visible = false;
@@ -1385,6 +1443,7 @@
         arPlacePanel.classList.add('is-hidden');
         arAdjustPanel.classList.remove('is-hidden');
         arLockedBar.classList.remove('is-visible');
+        arFreeroamControls.classList.remove('is-visible');
         updateARTransform();
       } else if (phase === 'locked') {
         arPivotGroup.visible = true;
@@ -1394,6 +1453,7 @@
         arPlacePanel.classList.add('is-hidden');
         arAdjustPanel.classList.add('is-hidden');
         arLockedBar.classList.add('is-visible');
+        arFreeroamControls.classList.add('is-visible');
       }
     }
 
@@ -1431,6 +1491,12 @@
     });
 
     document.getElementById('btnUnlockAR').addEventListener('click', () => {
+      state.ar.basePosition.copy(arPivotGroup.position);
+      state.ar.basePosition.y -= state.ar.elevOffset;
+      state.ar.joyX = 0;
+      state.ar.joyY = 0;
+      state.ar.elevDir = 0;
+      state.ar.velocity.set(0, 0, 0);
       setARPhase('adjusting');
     });
 
@@ -1559,8 +1625,7 @@
     // 9. FREEROAM INPUTS (DESKTOP WASD + SMARTPHONE JOYSTICK)
     // =========================================================================
     window.addEventListener('keydown', (e) => {
-      if (renderer.xr.isPresenting) return;
-      if (['KeyW','KeyA','KeyS','KeyD','KeyQ','KeyE','Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code)) {
+      if (!renderer.xr.isPresenting && ['KeyW','KeyA','KeyS','KeyD','KeyQ','KeyE','Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code)) {
         cancelCameraTransition();
       }
       state.keys[e.code] = true;
@@ -1683,6 +1748,62 @@
     bindElevBtn('btnElevUp', 1);
     bindElevBtn('btnElevDown', -1);
 
+    // AR Virtual Joystick & Elevation (Active when Locked)
+    const arJoyEl = document.getElementById('arJoystick');
+    const arKnobEl = document.getElementById('arJoystickKnob');
+    let arJoyPointerId = null;
+    let arJoyCX = 0, arJoyCY = 0;
+
+    arJoyEl.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      arJoyPointerId = e.pointerId;
+      const rect = arJoyEl.getBoundingClientRect();
+      arJoyCX = rect.left + rect.width / 2;
+      arJoyCY = rect.top + rect.height / 2;
+      arJoyEl.setPointerCapture?.(e.pointerId);
+      updateARJoystick(e.clientX, e.clientY);
+    });
+    arJoyEl.addEventListener('pointermove', (e) => {
+      if (e.pointerId !== arJoyPointerId) return;
+      e.stopPropagation();
+      updateARJoystick(e.clientX, e.clientY);
+    });
+    function resetARJoystick(e) {
+      if (e.pointerId !== arJoyPointerId) return;
+      arJoyPointerId = null;
+      state.ar.joyX = 0;
+      state.ar.joyY = 0;
+      arKnobEl.style.transform = 'translate3d(0, 0, 0)';
+    }
+    arJoyEl.addEventListener('pointerup', resetARJoystick);
+    arJoyEl.addEventListener('pointercancel', resetARJoystick);
+
+    function updateARJoystick(clientX, clientY) {
+      let dx = clientX - arJoyCX;
+      let dy = clientY - arJoyCY;
+      const dist = Math.hypot(dx, dy);
+      if (dist > maxJoyDist) {
+        dx = (dx / dist) * maxJoyDist;
+        dy = (dy / dist) * maxJoyDist;
+      }
+      arKnobEl.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
+      state.ar.joyX = dx / maxJoyDist;
+      state.ar.joyY = -dy / maxJoyDist;
+    }
+
+    function bindARElevBtn(id, dir) {
+      const btn = document.getElementById(id);
+      const start = (e) => { e.stopPropagation(); state.ar.elevDir = dir; btn.classList.add('is-pressed'); };
+      const stop = (e) => { e.stopPropagation(); if (state.ar.elevDir === dir) state.ar.elevDir = 0; btn.classList.remove('is-pressed'); };
+      btn.addEventListener('pointerdown', start);
+      btn.addEventListener('pointerup', stop);
+      btn.addEventListener('pointercancel', stop);
+      btn.addEventListener('pointerleave', stop);
+    }
+    bindARElevBtn('btnArElevUp', 1);
+    bindARElevBtn('btnArElevDown', -1);
+
+
     document.querySelectorAll('[data-cam]').forEach((btn) => {
       btn.addEventListener('click', () => transitionCameraTo(btn.dataset.cam, false));
     });
@@ -1767,6 +1888,39 @@
               arStatusText.textContent = 'SCAN LANTAI...';
             }
           }
+        }
+
+        // Hybrid AR Walkthrough: WASD + Smartphone Joystick + Elevation while Locked
+        if (state.ar.phase === 'locked') {
+          const xrCam = renderer.xr.getCamera();
+          forwardVec.set(0, 0, -1).applyQuaternion(xrCam.quaternion);
+          forwardVec.y = 0;
+          if (forwardVec.lengthSq() > 0.0001) forwardVec.normalize();
+          rightVec.crossVectors(forwardVec, upVec).normalize();
+
+          let moveForward = state.ar.joyY;
+          let moveRight = state.ar.joyX;
+          let moveUp = state.ar.elevDir;
+
+          if (state.keys['KeyW'] || state.keys['ArrowUp']) moveForward += 1;
+          if (state.keys['KeyS'] || state.keys['ArrowDown']) moveForward -= 1;
+          if (state.keys['KeyD'] || state.keys['ArrowRight']) moveRight += 1;
+          if (state.keys['KeyA'] || state.keys['ArrowLeft']) moveRight -= 1;
+          if (state.keys['KeyE'] || state.keys['Space']) moveUp += 1;
+          if (state.keys['KeyQ'] || state.keys['ShiftLeft'] || state.keys['ShiftRight']) moveUp -= 1;
+
+          wishVel.set(0, 0, 0);
+          wishVel.addScaledVector(forwardVec, moveForward);
+          wishVel.addScaledVector(rightVec, moveRight);
+          if (wishVel.lengthSq() > 1) wishVel.normalize();
+          wishVel.multiplyScalar(state.ar.walkSpeed);
+          wishVel.y = moveUp * state.ar.walkSpeed * 0.65;
+
+          const arSmooth = 1 - Math.exp(-9.0 * dt);
+          state.ar.velocity.lerp(wishVel, arSmooth);
+
+          // Geser dunia (bangunan) berlawanan arah gerak kamera agar terasa berjalan/naik lantai
+          arPivotGroup.position.addScaledVector(state.ar.velocity, -dt);
         }
 
         renderer.render(scene, camera);
